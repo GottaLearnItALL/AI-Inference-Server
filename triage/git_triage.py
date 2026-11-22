@@ -2,9 +2,14 @@ from openai import OpenAI
 import json
 from triage.db import DB_PATH
 import sqlite3
+from mlx_lm import load
+from statistics import median
 
 client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key='x')
 
+model,tokenizer = load('mlx-community/Qwen3-4B-Instruct-2507-4bit')
+
+MAX_CHARS = 6000
 
 def parse_sections(body):
     
@@ -30,7 +35,9 @@ def build_text(title,body):
             parts.append(content)
     if len(parts) == 1:
         parts.append(body[:2000])
-    return "\n\n".join(parts)
+    
+    output = "\n\n".join(parts)
+    return output[:MAX_CHARS]
 
 
 
@@ -77,33 +84,64 @@ if __name__ == "__main__":
     langchain-text-splitters: document splitting utilities
     """
 
-    results = []
-    COMPONENT_MAP = {
-        "langchain-core": "core",
-        "langchain": "langchain",
-        "langchain-openai": "openai",
-        "langchain-anthropic": "anthropic",
-        "langchain-text-splitters": "text-splitters",
-        "mcp": "mcp",
-        "other": "other",
-    }
-    for number, title, body, labels_json in rows[:10]:
-        labels = json.loads(labels_json)
-        text = build_text(title, body)
-        r = client.chat.completions.create(
-            model="qwen",
-            messages=[
-                {"role":"system","content":SYS_PROMPT},
-                {"role":"user","content":text}], max_tokens=200)
+    # results = []
+    # COMPONENT_MAP = {
+    #     "langchain-core": "core",
+    #     "langchain": "langchain",
+    #     "langchain-openai": "openai",
+    #     "langchain-anthropic": "anthropic",
+    #     "langchain-text-splitters": "text-splitters",
+    #     "mcp": "mcp",
+    #     "other": "other",
+    # }
+    # for number, title, body, labels_json in rows[:10]:
+    #     labels = json.loads(labels_json)
+    #     text = build_text(title, body)
+    #     r = client.chat.completions.create(
+    #         model="qwen",
+    #         messages=[
+    #             {"role":"system","content":SYS_PROMPT},
+    #             {"role":"user","content":text}], max_tokens=200)
 
-        pred = json.loads(r.choices[0].message.content)
-        results.append({
-            "number": number,
-            "pred_type": pred["type"],
-            "true_type": true_value(labels, TYPES),
-            "pred_comp": COMPONENT_MAP.get(pred["component"],"other"),
-            "true_comp": true_value(labels, COMPONENTS),
-        })
+    #     pred = json.loads(r.choices[0].message.content)
+    #     results.append({
+    #         "number": number,
+    #         "pred_type": pred["type"],
+    #         "true_type": true_value(labels, TYPES),
+    #         "pred_comp": COMPONENT_MAP.get(pred["component"],"other"),
+    #         "true_comp": true_value(labels, COMPONENTS),
+    #     })
 
-    print(results)
+    sys_prompt = len(tokenizer.apply_chat_template([
+        {"role":"system", "content":SYS_PROMPT}
+    ]))
+
+    sys_token = tokenizer.apply_chat_template([
+        {"role":"system", "content":SYS_PROMPT}
+    ])  
+     
+    rows = conn.execute("SELECT title, body FROM issues").fetchall()
+    texts = [build_text(title,body) for title,body in rows]
+    full_tokens = tokenizer.apply_chat_template(
+        [
+            {"role":"system", "content":SYS_PROMPT},
+            {"role":"user", "content":texts[0]}
+        ]
+    )
+
+    print(f"System Tokens: {sys_token}")
+    print(f"Full Tokens: {full_tokens}")
+    print(f"Aligned: {full_tokens[:len(sys_token)] == sys_token}")
+
+    tokenized_results = []
+    for res in texts:
+        token_result = len(tokenizer.encode(res))
+        tokenized_results.append(token_result)
+    print(f"MAX SYSTEM PROMPT TOKENS SIZE: {sys_prompt}")
+    print(f"MAX ISSUE TOKENS SIZE: {max(tokenized_results)}")
+    print(f"MIN ISSUE TOKENs SIZE: {min(tokenized_results)}")
+    print(f"MEDIAN ISSUE TOKENs SIZE: {median(tokenized_results)}")
+    print(f"SYSTEM PERCENT: {(sys_prompt)/(sys_prompt+median(tokenized_results))}")
+
+    
 

@@ -150,3 +150,4 @@ queue nobody reads.
 available memory. (Phase 5.)
 - Prefill is unbatched — one pass per new request.
 
+End to end, 10 issues with caching on vs off: all 30 classification fields identical; 8/10 results byte-identical; 2 differed only in summary wording due to bf16 near-ties.

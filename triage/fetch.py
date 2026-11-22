@@ -12,18 +12,15 @@ cursor = connection.cursor()
 endpoint = 'https://api.github.com/repos/langchain-ai/langchain/issues'
 
 def fetch_all():
-
     page = 1
     skipped = 0
     while True:
-        if page > 2: 
-            break
         try:
             data = requests.get(endpoint,
             params={
                 "state": "open",
                 "per_page":100,
-                #"page":page
+                "page": page
                 },
             headers={
                 "Accept": "application/vnd.github+json",
@@ -32,6 +29,9 @@ def fetch_all():
             data.raise_for_status()
 
             batch = data.json()
+
+            print(page, len(batch), data.headers.get('X-RateLimit-Remaing'))
+
             if not batch:
                 break
                 

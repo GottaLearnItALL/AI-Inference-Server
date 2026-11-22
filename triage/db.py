@@ -14,18 +14,21 @@ DB_PATH = Path(__file__).resolve().parent.parent / "data" / "git_triage.db"
 SCHEMA = [
     """
     CREATE TABLE IF NOT EXISTS issues (
-        number      INTEGER PRIMARY KEY,
+        number      INTEGER,
+        repo        TEXT,
         title       TEXT,
         body        TEXT,
         labels      TEXT,
         state       TEXT,
         created_at  TEXT,
-        fetched_at  TEXT
+        fetched_at  TEXT,
+        PRIMARY KEY (number,repo)
     )
     """,
     """
     CREATE TABLE IF NOT EXISTS jobs (
         id          TEXT PRIMARY KEY,
+        repo        TEXT,
         created_at  TEXT,
         total       INTEGER,
         config      TEXT
@@ -42,6 +45,14 @@ SCHEMA = [
         started_at      TEXT,
         finished_at     TEXT,
         PRIMARY KEY (job_id, issue_number)
+    )
+    """,
+    """ 
+    CREATE TABLE IF NOT EXISTS repo (
+        repo_name   TEXT PRIMARY KEY,
+        repo_fetched TEXT,
+        issue_num INTEGER,
+        label_config TEXT 
     )
     """,
 ]

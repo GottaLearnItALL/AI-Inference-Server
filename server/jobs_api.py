@@ -1,5 +1,5 @@
-from fastapi import APIRouter, FastAPI, HTTPException
-from pydantic import BaseModel, ValidationError
+from fastapi import APIRouter,HTTPException
+from pydantic import BaseModel
 from uuid import uuid4
 import sqlite3
 from triage.db import DB_PATH
@@ -9,6 +9,8 @@ from triage.git_triage import build_text
 from openai import AsyncOpenAI
 import json
 from typing import Literal
+from urllib.parse import urlsplit
+from triage.fetch import fetch_all
 
 MAX_ATTEMPTS = 3
 ALLOWED_COMPONENTS = ["langchain-core", "langchain", "langchain-openai",
@@ -41,8 +43,12 @@ client = AsyncOpenAI(base_url="http://127.0.0.1:8000/v1", api_key='x')
 
 job_api = APIRouter()
 
+class RepoRequeust(BaseModel):
+    url: str
+
 class JobRequest(BaseModel):
     issue_numbers: list[int] | None = None
+    repo: str
     config: str | None = None
 
 class TriageResult(BaseModel):
@@ -54,11 +60,78 @@ class TriageResult(BaseModel):
     summary: str
 
 
-@job_api.get("/v1/jobs/{job_id}")
-async def get_job(job_id:str):
+def parse_repo_url(raw:str) -> str:
+    raw = raw.strip()
+    if "://" not in raw:
+        raw = "http://" + raw
+    url = urlsplit(raw)
+    if url.netloc.lower() not in ("github.com", "www.github.com"):
+        raise ValueError(f"not a repo URL: {raw}")
+    
+    parts = url.path.strip("/").split("/")
+    if len(parts) < 2 or not parts[0] or not parts[1]:
+        raise ValueError(f"not a repo URL: {raw}")
+    owner,name = parts[0],parts[1].removesuffix(".git")
+    return f'{owner}/{name}'.lower()
+
+@job_api.get("/v1/repos/{owner}/{name}")
+async def get_repo(owner: str, name: str):
+    repo = f"{owner}/{name}".lower()
     with sqlite3.connect(DB_PATH) as conn:
-        fetch_job = "SELECT total FROM jobs WHERE id = ?"
-        row = conn.execute(fetch_job,(job_id,)).fetchone()
+        row = conn.execute(
+            "SELECT status, issue_count, fetched_at, error FROM repos WHERE repo=?",
+            (repo,),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"repo {repo} not found")
+    status, issue_count, fetched_at, error = row
+    return {
+        "repo": repo,
+        "status": status,
+        "issue_count": issue_count,
+        "fetched_at": fetched_at,
+        "error": error,
+    }
+@job_api.post("/v1/repos")
+async def fetch_repo(body:RepoRequeust):
+    #parse the url
+    try:
+        repo = parse_repo_url(body.url)
+    except Exception as e:
+        raise HTTPException(status_code=422,detail=str(e))
+
+    with sqlite3.connect(DB_PATH) as conn:
+        # Upsert into ROWS anbd set status = fetching
+        repo_upsert = """INSERT INTO repos (repo, status) VALUES (:r, 'fetching') 
+        ON CONFLICT(repo) DO UPDATE SET status='fetching',error=NULL"""
+        conn.execute(repo_upsert,{"r":repo})
+        # Delete Old Fetched Issues Before Re Fetching
+        conn.execute("DELETE FROM issues WHERE repo=?",(repo,))
+        
+    # Starts the Async Fetch, So it does not hold up the execution
+    asyncio.create_task(run_fetch(repo))
+
+    return {"repo":repo, "status":"fetching"}
+
+async def run_fetch(repo):
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        await asyncio.to_thread(fetch_all, repo)
+        issue_count = conn.execute("SELECT COUNT(*) FROM issues WHERE repo=?",(repo,)).fetchone()
+        conn.execute("UPDATE repos SET status='ready',issue_count=?,fetched_at=? WHERE repo=?",(issue_count[0],datetime.now(timezone.utc).isoformat(),repo))
+        conn.commit()
+    except Exception as e:
+        conn.execute("UPDATE repos SET status='failed',error=? WHERE repo=?",(str(e),repo,))
+        conn.commit()
+    conn.close()
+
+
+@job_api.get("/v1/jobs/{job_id}")
+async def get_job(job_id:str,repo):
+    repo = parse_repo_url(repo)
+    with sqlite3.connect(DB_PATH) as conn:
+        fetch_job = "SELECT total FROM jobs WHERE id = ? and repo=?"
+        row = conn.execute(fetch_job,(job_id,repo)).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail=f"Job Does Not Exist")
         fetch_items = """SELECT status, COUNT(*) FROM items 
@@ -76,6 +149,7 @@ async def get_job(job_id:str):
 
 
 @job_api.get("/v1/jobs/{job_id}/results")
+# Fetched the results of the issues using job_id
 async def job_results(job_id:str):
     with sqlite3.connect(DB_PATH) as conn:
         fetch_job = "SELECT 1 FROM jobs WHERE id=?"
@@ -86,38 +160,44 @@ async def job_results(job_id:str):
         rows = conn.execute(fetch_result, (job_id,)).fetchall()
     return [{"issue_number":n, **json.loads(result)} for n,result in rows]
 
-async def run_job(job_id,n_workers=10):
-    await asyncio.gather(*[worker(job_id) for _ in range(n_workers)])
+async def run_job(job_id,repo,n_workers=10):
+    await asyncio.gather(*[worker(job_id,repo) for _ in range(n_workers)])
 
 @job_api.post("/v1/jobs")
 async def queue_jobs(data: JobRequest):
     job_id = "job_" + uuid4().hex[:12]
+    repo = parse_repo_url(data.repo)
     with sqlite3.connect(DB_PATH) as conn:
+        repo_check = conn.execute("SELECT repo,status FROM repos WHERE repo=?",(repo,)).fetchone()
+        if not repo_check:
+            raise HTTPException(status_code=404,detail="repo not found — POST /v1/repos first")
+        if repo_check[1] != "ready":
+            raise HTTPException(status_code=409,detail=f"repo is {repo_check[1]}, not ready")
         if not data.issue_numbers:
-            numbers_query = "SELECT number FROM issues"
-            numbers = [r[0] for r in conn.execute(numbers_query).fetchall()]
+            numbers_query = "SELECT number FROM issues WHERE repo=?"
+            numbers = [r[0] for r in conn.execute(numbers_query,(data.repo,)).fetchall()]
             if not numbers:
                 raise HTTPException(422, "no issues table in database run uv run python -m triage.fetch")
         else:
             numbers = data.issue_numbers
-            known = {r[0] for r in conn.execute("SELECT number FROM issues")}
+            known = {r[0] for r in conn.execute("SELECT number FROM issues WHERE repo=?",(repo,))}
             missing = [n for n in numbers if n not in known]
             if missing:
                 raise HTTPException(status_code=422, detail=f"unknown issues: {missing[:10]}")
-        insert_query = "INSERT INTO jobs (id, created_at, total, config) VALUES (?,?,?,?)"
+        insert_query = "INSERT INTO jobs (id,repo,created_at, total, config) VALUES (?,?,?,?,?)"
         created_at = datetime.now(timezone.utc).isoformat()
         total = len(numbers)
         config = data.config
-        conn.execute(insert_query, (job_id, created_at, total, config))
+        conn.execute(insert_query, (job_id,repo,created_at, total, config))
 
         items_insert_query = "INSERT INTO items (job_id, issue_number) VALUES (?,?)"
         conn.executemany(items_insert_query, [(job_id,n) for n in numbers])        
         conn.commit()
-    asyncio.create_task(run_job(job_id))
+    asyncio.create_task(run_job(job_id,repo))
     return {"job_id":job_id, "status":"queued","total":total}
 
 
-async def worker(job_id):
+async def worker(job_id,repo):
     conn = sqlite3.connect(DB_PATH)
     
     while True:
@@ -135,8 +215,8 @@ async def worker(job_id):
         conn.commit()
     
         # 2. LOOK UP: title, body FROM issues WHERE number=?
-        fetch_issue_query = "SELECT title, body FROM issues WHERE number=?"
-        issue = conn.execute(fetch_issue_query, (issue_number,)).fetchone()
+        fetch_issue_query = "SELECT title, body FROM issues WHERE number=? AND repo=?"
+        issue = conn.execute(fetch_issue_query, (issue_number,repo)).fetchone()
         if issue is None:
             conn.execute(
                 "UPDATE items SET status='failed', error=:e, finished_at=:t "
@@ -176,12 +256,13 @@ async def worker(job_id):
             # 5. WRITE BACK: UPDATE items SET status='done', result=?, finished_at=?
             conn.execute(
                 "UPDATE items SET status='done', result=:r, finished_at=:t "
-                "WHERE job_id=:j AND issue_number=:n",
+                "WHERE job_id=:j AND issue_number=:n AND repo=:r",
                 {
                     "r": json.dumps(parsed),
                     "t": datetime.now(timezone.utc).isoformat(),
                     "j": job_id,
                     "n": issue_number,
+                    "r":repo
                 },
             )
             conn.commit()

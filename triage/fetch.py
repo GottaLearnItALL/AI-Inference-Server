@@ -6,12 +6,14 @@ from triage.db import DB_PATH, init_db
 
 load_dotenv()
 init_db(DB_PATH)
-connection = sqlite3.connect(DB_PATH)
-cursor = connection.cursor()
 
-endpoint = 'https://api.github.com/repos/langchain-ai/langchain/issues'
 
-def fetch_all():
+
+def fetch_all(repo:str):
+    # repo = "langchain-ai/langchain"
+    connection = sqlite3.connect(DB_PATH)
+    cursor = connection.cursor()
+    endpoint = f'https://api.github.com/repos/{repo}/issues'
     page = 1
     skipped = 0
     while True:
@@ -47,9 +49,9 @@ def fetch_all():
                 labels = json.dumps([l["name"] for l in issues["labels"]])
                 body = issues['body'] or ""
                 print(f"Fetched {title}")
-                upsert_query = "INSERT OR REPLACE INTO issues (number, title, body, labels, state, created_at, fetched_at) VALUES (?,?,?,?,?,?,?)"
+                upsert_query = "INSERT OR REPLACE INTO issues (number,repo, title, body, labels, state, created_at, fetched_at) VALUES (?,?,?,?,?,?,?,?)"
                 try:
-                    cursor.execute(upsert_query, (issue_id, title, body, labels, state, created_at ,datetime.now(timezone.utc).isoformat()))
+                    cursor.execute(upsert_query, (issue_id, repo, title, body, labels, state, created_at ,datetime.now(timezone.utc).isoformat()))
                 except Exception as e:
                     print(f"Exception {e} occured")
                     break

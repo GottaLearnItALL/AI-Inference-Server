@@ -48,11 +48,13 @@ SCHEMA = [
     )
     """,
     """ 
-    CREATE TABLE IF NOT EXISTS repo (
-        repo_name   TEXT PRIMARY KEY,
-        repo_fetched TEXT,
-        issue_num INTEGER,
-        label_config TEXT 
+    CREATE TABLE IF NOT EXISTS repos (
+        repo   TEXT PRIMARY KEY,
+        fetched_at TEXT,
+        issue_count INTEGER,
+        label_config TEXT,
+        status NOT NULL DEFAULT 'fetching',
+        error TEXT
     )
     """,
 ]

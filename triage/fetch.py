@@ -70,5 +70,3 @@ def fetch_all(repo:str):
 
 if __name__ == "__main__":
     fetch_all()
-
-

@@ -8,8 +8,6 @@ import time
 import traceback
 import os
 
-from server.jobs_api import SYS_PROMPT
-
 USE_PREFIX_CACHE = os.environ.get("USE_PREFIX_CACHE","1") == "1"
 
 
@@ -22,6 +20,7 @@ request_queue: asyncio.Queue = asyncio.Queue()
 class Request:
     prompt_tokens: list[int]
     max_tokens: int
+    prefix_tokens: list[int] | None = None
     out_queue: asyncio.Queue = field(default_factory=asyncio.Queue)
     generated: list[int] = field(default_factory=list)
     cache: Any = None
@@ -37,22 +36,15 @@ def copy_prefix_cache(prefix_cache):
 
     return copies
 
-def build_prefix(): 
-    # 1. Template the message
-    prefix_token = tokenizer.apply_chat_template([{
-        "role":"system", "content": SYS_PROMPT
-    }])
-
-    #2. Make the prefix cache
+def build_prefix(tokens: list[int]): 
     prefix_cache = make_prompt_cache(model)
-    model([mx.array(prefix_token)],cache=prefix_cache)
-    mx.eval([c.keys, c.values] for c in prefix_cache)
+    model(mx.array([tokens]),cache=prefix_cache)
+    mx.eval([a for c in prefix_cache for a in (c.keys, c.values)])
 
-    return prefix_token, prefix_cache
+    return prefix_cache
 
-def report(stats,hit_miss,wall):
+def report(stats,counts,wall):
     busy = stats["prefills_s"] + stats["decode_s"]
-    total = hit_miss["prefix_hits"] + hit_miss["prefix_misses"]
     share = stats["prefills_s"] / busy if busy else 0
     other = wall - stats["prefills_s"] - stats["decode_s"]
     print(f"steps={stats['steps']} "
@@ -61,9 +53,8 @@ def report(stats,hit_miss,wall):
                         f"prefill={stats['prefills_s']:.1f}s decode={stats['decode_s']:.1f}s "
                         f"prefill_share={share:.0%}")
     print(f"steps/s={stats['steps'] / wall:.1f}  other={other:.1f}s")
-    print(f"Prefix Hit: {hit_miss["prefix_hits"]}")
-    print(f"Prefix Misses: {hit_miss["prefix_misses"]}")
-    print(f"prefix hits {hit_miss['prefix_hits']}/{total}")
+    print(f"prefix: hits={counts['hits']} rebuilds={counts['rebuilds']} "
+      f"no_prefix={counts['no_prefix']}")
 
 # Endpoint Async
 
@@ -79,14 +70,9 @@ async def engine_loop():
         REPORT_EVERY = 10
 
         # PREFIX CACHE ----------------------|
-        if USE_PREFIX_CACHE:
-            prefix_tokens,prefix_cache = build_prefix()
-            prefix_len = len(prefix_tokens)
-            print(f"prefix caching: ON {prefix_len}")
-        else:
-            prefix_tokens = None
-            prefix_len = None
-            print(f"prefix caching: OFF {prefix_len}")
+        counts = {"hits": 0, "rebuilds": 0, "no_prefix": 0}
+        cached_prefix_tokens = None
+        prefix_cache = None
 
         while True:
             # ---------------------------------------------------------------
@@ -108,15 +94,22 @@ async def engine_loop():
             prefill_start = time.perf_counter()
             for req in new_requests:
                 input_ids = mx.array([req.prompt_tokens])
-                if USE_PREFIX_CACHE and req.prompt_tokens[:prefix_len] == prefix_tokens:
-                    req.cache = copy_prefix_cache(prefix_cache)
-                    logits = model(input_ids[:,prefix_len:], cache=req.cache)
-                    hit_miss['prefix_hits'] += 1
-                else:
+                p = req.prefix_tokens if USE_PREFIX_CACHE else None
+
+                if p is None:
                     req.cache = make_prompt_cache(model)
                     logits = model(input_ids, cache=req.cache)
-                    if USE_PREFIX_CACHE:
-                        hit_miss['prefix_misses'] += 1
+                    counts["no_prefix"] += 1
+
+                else:
+                    if p != cached_prefix_tokens:
+                        prefix_cache = build_prefix(p)
+                        cached_prefix_tokens = p
+                        counts["rebuilds"] += 1
+                    else:
+                        counts["hits"] += 1
+                    req.cache = copy_prefix_cache(prefix_cache)
+                    logits = model(input_ids[:, len(p):], cache=req.cache)
 
                 
                 next_logits = logits[:,-1,:]

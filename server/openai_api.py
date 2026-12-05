@@ -5,6 +5,7 @@ from uuid import uuid4
 from time import time
 from fastapi.responses import StreamingResponse
 import json
+
 api_router = APIRouter()
 
 class Message(BaseModel):
@@ -37,13 +38,24 @@ class ChatCompletionsResponse(BaseModel):
     choices: list[Choice]
 
 
+def system_prefix(messages: list[dict],prompt_tokens: list[int] | None):
+    if not messages or messages[0]["role"] != "system":
+        return None
+    prefix = tokenizer.apply_chat_template([messages[0]], add_generation_prompt=False)
+    if prompt_tokens[:len(prefix)] != prefix:
+        return None 
+    return prefix
+
+
 @api_router.post("/v1/chat/completions")
 async def chat_completions(body: ChatCompletionsRequest):
     message = [m.model_dump() for m in body.messages]
     max_tokens = body.max_tokens or 512
     prompt = tokenizer.apply_chat_template(message, add_generation_prompt=True)
-    
-    request = Request(prompt,body.max_tokens)
+
+    request = Request(prompt_tokens=prompt,
+    max_tokens=body.max_tokens or 512,
+    prefix_tokens=system_prefix(message, prompt))
     await request_queue.put(request)
 
     pieces = []

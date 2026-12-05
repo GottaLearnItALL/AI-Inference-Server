@@ -1,6 +1,7 @@
 from fastapi import APIRouter,HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel,create_model
 from uuid import uuid4
+from typing import Literal
 import sqlite3
 from triage.db import DB_PATH
 from datetime import datetime,timezone
@@ -13,32 +14,8 @@ from urllib.parse import urlsplit
 from triage.fetch import fetch_all
 
 MAX_ATTEMPTS = 3
-ALLOWED_COMPONENTS = ["langchain-core", "langchain", "langchain-openai",
-                        "langchain-anthropic", "langchain-text-splitters",
-                        "mcp", "other"]
-SYS_PROMPT =  """  You are triaging Github issues for the langchainai/langchain repository.
-                
-                Return ONLY in JSON object with these exact field:
-                
-                "type":      one of ["bug", "feature request", "documentation"]
-                "component": one of ["langchain-core", "langchain", "langchain-openai",
-                        "langchain-anthropic", "langchain-text-splitters",
-                        "mcp", "other"]
-                "severity":  one of ["low", "medium", "high"]
-                "summary":   one sentence describing the issue
 
-                No markdown, no code fences, no explanation. JSON only.
 
-                Choose the component from the package in the import paths and file paths,
-    not from words that appear in error messages.
-
-    Here are more details about each components:
-
-    langchain-core: base abstractions — Runnable, messages, prompts, callbacks, tracers
-    langchain: agents, middleware, chains, high-level APIs built on core
-    langchain-openai / langchain-anthropic: provider chat model integrations
-    langchain-text-splitters: document splitting utilities
-    """
 client = AsyncOpenAI(base_url="http://127.0.0.1:8000/v1", api_key='x')
 
 job_api = APIRouter()
@@ -51,13 +28,27 @@ class JobRequest(BaseModel):
     repo: str
     config: str | None = None
 
-class TriageResult(BaseModel):
-    type: Literal["bug", "feature request", "documentation"]
-    component: Literal["langchain-core", "langchain", "langchain-openai",
-                        "langchain-anthropic", "langchain-text-splitters",
-                        "mcp", "other"]
-    severity: Literal["low", "medium", "high"]
-    summary: str
+def build_system_prompt(config,repo):
+    
+    sys_prompt =  f"""  You are triaging Github issues for the {repo} repository.
+                
+                Return ONLY in JSON object with these exact field:
+                
+                "type":      one of {config["types"].keys()}
+                "component": one of {tuple(config["components"].keys()) + ("other",)}"
+                "severity":  one of ["low", "medium", "high"]
+                "summary":   one sentence describing the issue
+
+                No markdown, no code fences, no explanation. JSON only.
+
+                Choose the component from the package in the import paths and file paths,
+    not from words that appear in error messages.
+
+    Here are more details about each components:
+
+    {config["components"].values()}"""
+
+    return sys_prompt
 
 
 def parse_repo_url(raw:str) -> str:
@@ -169,6 +160,7 @@ async def queue_jobs(data: JobRequest):
     repo = parse_repo_url(data.repo)
     with sqlite3.connect(DB_PATH) as conn:
         repo_check = conn.execute("SELECT repo,status FROM repos WHERE repo=?",(repo,)).fetchone()
+        
         if not repo_check:
             raise HTTPException(status_code=404,detail="repo not found — POST /v1/repos first")
         if repo_check[1] != "ready":
@@ -199,7 +191,17 @@ async def queue_jobs(data: JobRequest):
 
 async def worker(job_id,repo):
     conn = sqlite3.connect(DB_PATH)
+    row = conn.execute("SELECT label_config FROM repos WHERE repo=?",(repo,)).fetchone()
+    if row is None or row[0] is None:
+        raise RuntimeError(f"no label config for {repo}; generate it first")
+    config = json.loads(row[0])
+    types = tuple(config["types"].keys())
+    components = tuple(config["components"].keys()) + ("other",)
     
+    TriageModel = create_model("TriageModel", type=Literal[types],
+    component=Literal[components], severity=Literal["low","medium","high"], summary=str)
+    sys_prompt = build_system_prompt(config, repo)
+
     while True:
         # 1. CLAIM: find one pending issue_number for this job    
         fetch_issue_number = "SELECT issue_number FROM items WHERE status='pending' AND job_id=? LIMIT 1"
@@ -241,7 +243,7 @@ async def worker(job_id,repo):
             r = await client.chat.completions.create(
                 model="Qwen",
                 messages=[
-                    {"role": "system", "content": SYS_PROMPT},
+                    {"role": "system", "content": sys_prompt},
                     {"role": "user", "content": text},
                 ],
                 max_tokens=200,
@@ -250,9 +252,9 @@ async def worker(job_id,repo):
             raw = raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
 
             parsed = json.loads(raw)
-            if parsed.get("component") not in ALLOWED_COMPONENTS:
+            if parsed.get("component") not in components:
                 parsed["component"] = "other"
-            TriageResult.model_validate(parsed)
+            TriageModel.model_validate(parsed)
             # 5. WRITE BACK: UPDATE items SET status='done', result=?, finished_at=?
             conn.execute(
                 "UPDATE items SET status='done', result=:r, finished_at=:t "

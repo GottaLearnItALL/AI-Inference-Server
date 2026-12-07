@@ -12,7 +12,10 @@ import json
 from typing import Literal
 from urllib.parse import urlsplit
 from triage.fetch import fetch_all
+import re
 
+
+_SHORT_FORM = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 MAX_ATTEMPTS = 3
 
 
@@ -51,19 +54,25 @@ def build_system_prompt(config,repo):
     return sys_prompt
 
 
-def parse_repo_url(raw:str) -> str:
+def parse_repo_url(raw: str) -> str:
     raw = raw.strip()
+
+    # Already canonical: "owner/name"
+    if _SHORT_FORM.match(raw):
+        return raw.removesuffix(".git").lower()
+
     if "://" not in raw:
-        raw = "http://" + raw
+        raw = "https://" + raw
     url = urlsplit(raw)
     if url.netloc.lower() not in ("github.com", "www.github.com"):
-        raise ValueError(f"not a repo URL: {raw}")
-    
+        raise ValueError(f"not a GitHub URL: {raw}")
+
     parts = url.path.strip("/").split("/")
     if len(parts) < 2 or not parts[0] or not parts[1]:
         raise ValueError(f"not a repo URL: {raw}")
-    owner,name = parts[0],parts[1].removesuffix(".git")
-    return f'{owner}/{name}'.lower()
+
+    owner, name = parts[0], parts[1].removesuffix(".git")
+    return f"{owner}/{name}".lower()
 
 @job_api.get("/v1/repos/{owner}/{name}")
 async def get_repo(owner: str, name: str):
@@ -118,11 +127,11 @@ async def run_fetch(repo):
 
 
 @job_api.get("/v1/jobs/{job_id}")
-async def get_job(job_id:str,repo):
-    repo = parse_repo_url(repo)
+async def get_job(job_id:str):
+    
     with sqlite3.connect(DB_PATH) as conn:
-        fetch_job = "SELECT total FROM jobs WHERE id = ? and repo=?"
-        row = conn.execute(fetch_job,(job_id,repo)).fetchone()
+        fetch_job = "SELECT total FROM jobs WHERE id = ?"
+        row = conn.execute(fetch_job,(job_id,)).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail=f"Job Does Not Exist")
         fetch_items = """SELECT status, COUNT(*) FROM items 
@@ -167,7 +176,7 @@ async def queue_jobs(data: JobRequest):
             raise HTTPException(status_code=409,detail=f"repo is {repo_check[1]}, not ready")
         if not data.issue_numbers:
             numbers_query = "SELECT number FROM issues WHERE repo=?"
-            numbers = [r[0] for r in conn.execute(numbers_query,(data.repo,)).fetchall()]
+            numbers = [r[0] for r in conn.execute(numbers_query,(repo,)).fetchall()]
             if not numbers:
                 raise HTTPException(422, "no issues table in database run uv run python -m triage.fetch")
         else:
@@ -258,13 +267,12 @@ async def worker(job_id,repo):
             # 5. WRITE BACK: UPDATE items SET status='done', result=?, finished_at=?
             conn.execute(
                 "UPDATE items SET status='done', result=:r, finished_at=:t "
-                "WHERE job_id=:j AND issue_number=:n AND repo=:r",
+                "WHERE job_id=:j AND issue_number=:n",
                 {
                     "r": json.dumps(parsed),
                     "t": datetime.now(timezone.utc).isoformat(),
                     "j": job_id,
                     "n": issue_number,
-                    "r":repo
                 },
             )
             conn.commit()

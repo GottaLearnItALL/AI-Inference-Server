@@ -201,7 +201,7 @@ async def engine_loop():
             window_done = wall >= REPORT_EVERY
             batch_drained = not active
             if stats['steps'] and (window_done or batch_drained):
-                report(stats,hit_miss,wall)
+                report(stats,counts,wall)
                 stats = {k: 0 for k in stats}
                 last_report = now
             
